@@ -53,6 +53,7 @@
   #ui-library li > button:first-child { flex: 1; min-width: 0; }
   #ui-error { color: #c0564a; min-height: 1.5em; }
   #ui-content { height: 100%; max-width: 68ch; margin: 0 auto; font-size: var(--fs); }
+  #ui-content.side { max-width: 120ch; }
   body.dragging::after {
     content: "drop to open"; position: fixed; inset: 0; z-index: 9;
     border: 1px dashed var(--fg); background: var(--bg); display: grid; place-items: center;
@@ -377,9 +378,16 @@ shadow.innerHTML = `<style>
   .note { margin-right: 2ch; }
   .note b { font-weight: bold; }
   .note.hl { background: var(--line); }
+  /* side mode: each note sits in a right-hand margin, level with the line it glosses */
+  :host { position: relative; }
+  .notes.side { position: absolute; top: 0; border-top: 0; border-left: 1px solid var(--line); padding: 0; overflow-x: hidden; }
+  .notes.side:empty { border-color: transparent; }
+  .notes.side .note { position: absolute; left: 2ch; right: 0; margin: 0; }
 </style><article></article><aside class="notes"></aside>`;
 const article = shadow.querySelector('article'), notesEl = shadow.querySelector('.notes');
-let notesOn = store.get('notes', true), refs = [], refPages = [];
+// notes: 'bottom' (band under the page), 'side' (margin beside each line) or 'off'
+let notesMode = { true: 'bottom', false: 'off' }[store.get('notes', 'bottom')] || store.get('notes', 'bottom');
+let refs = [], refPages = [], side = false;
 const noteCache = new Map();
 function noteNode(k) {
   if (!noteCache.has(k)) {
@@ -413,8 +421,20 @@ function renderNotes(p) {
 const GAP = 48;
 let page = 0, pages = 1, pageW = 0;
 function layout() {
-  pageW = $('content').clientWidth;
-  const H = $('content').clientHeight;
+  const box = $('content'), want = notesMode === 'side' && refs.length > 0;
+  box.classList.toggle('side', want);
+  let W = box.clientWidth;
+  side = want && W >= 600; // too narrow for a margin: fall back to the bottom band
+  if (want && !side) { box.classList.remove('side'); W = box.clientWidth; }
+  const H = box.clientHeight, SG = side ? 32 : 0;
+  // The text keeps room for a full verse line plus its number (66 characters); the margin gets the rest (220–420px).
+  const probe = Object.assign(document.createElement('span'), { textContent: '0'.repeat(66) });
+  probe.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-size:${fontSize}px`;
+  document.body.append(probe);
+  const lineW = probe.offsetWidth;
+  probe.remove();
+  pageW = side ? Math.min(W - SG - 220, Math.max(lineW, W - SG - 420)) : W;
+  const N = side ? W - SG - pageW : 0;
   article.style.width = article.style.columnWidth = pageW + 'px';
   const fit = B => {
     article.style.height = H - B + 'px';
@@ -423,8 +443,11 @@ function layout() {
     pages = Math.max(1, Math.round((article.scrollWidth + GAP) / (pageW + GAP)));
     refPages = refs.map(pageOf);
   };
-  notesEl.hidden = !(notesOn && refs.length);
+  notesEl.hidden = notesMode === 'off' || !refs.length;
+  notesEl.classList.toggle('side', side);
+  Object.assign(notesEl.style, { left: side ? pageW + SG + 'px' : '', width: side ? N + 'px' : '' });
   if (notesEl.hidden) return fit(0);
+  if (side) { fit(0); notesEl.style.height = H + 'px'; return; }
   // Size the notes band to the page that needs the most room (capped at 40% of the window).
   let B = Math.round(H * .3);
   for (let pass = 0; pass < 3; pass++) {
@@ -441,8 +464,23 @@ function layout() {
 function goPage(n) {
   page = Math.min(pages - 1, Math.max(0, n));
   article.scrollLeft = page * (pageW + GAP);
-  if (!notesEl.hidden) { renderNotes(page); notesEl.scrollTop = 0; }
+  if (!notesEl.hidden) { renderNotes(page); if (side) placeSide(); notesEl.scrollTop = 0; }
   updateProgress();
+}
+// Side notes: put each note level with its reference, then nudge them apart so none overlap.
+function placeSide() {
+  const items = [...notesEl.children], top0 = article.getBoundingClientRect().top, H = article.clientHeight, pad = 6;
+  const want = items.map(n => {
+    const a = refs.find((r, i) => refPages[i] === page && r.getAttribute('data-note') === n.dataset.key);
+    return a ? a.getBoundingClientRect().top - top0 : 0;
+  });
+  const hs = items.map(n => n.offsetHeight), tops = [];
+  let y = 0;
+  want.forEach((w, i) => { tops[i] = Math.max(w, y); y = tops[i] + hs[i] + pad; });
+  let lim = H; // pull the tail back up if it runs off the bottom
+  for (let i = tops.length - 1; i >= 0; i--) { if (tops[i] + hs[i] > lim) tops[i] = lim - hs[i]; lim = tops[i] - pad; }
+  if (tops[0] < 0) { y = 0; tops.forEach((_, i) => { tops[i] = y; y += hs[i] + pad; }); } // too many: stack and let the margin scroll
+  items.forEach((n, i) => { n.style.top = tops[i] + 'px'; });
 }
 // Next/previous readable section, skipping sections that hold only notes.
 function step(i, d) { do i += d; while (book.skip.has(i)); return i; }
@@ -645,7 +683,7 @@ const menus = {
   ],
   theme: () => ['light', 'dark'].map(t => [(t === theme ? '* ' : '  ') + t, () => setTheme(t), true]),
   click: () => [true, false].map(v => [(v === clickTurn ? '* ' : '  ') + (v ? 'on' : 'off'), () => { clickTurn = v; store.set('clickTurn', v); }, true]),
-  notes: () => [true, false].map(v => [(v === notesOn ? '* ' : '  ') + (v ? 'on' : 'off'), () => { notesOn = v; store.set('notes', v); relayout(); }, true]),
+  notes: () => ['bottom', 'side', 'off'].map(v => [(v === notesMode ? '* ' : '  ') + v, () => { notesMode = v; store.set('notes', v); relayout(); }, true]),
 };
 let menuName = null;
 function openMenu(name, focusIndex) {
