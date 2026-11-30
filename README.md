@@ -10,6 +10,7 @@ Or download `Zen EPUB Reader.html` and double-click it.
 - `≡` or `m` opens the menu: contents, text size, light/dark theme, library
 - Pages fit the window: `←` `→`, space, mouse wheel, or a click turn the page
 - `-` `+` change text size
+- Footnotes and glosses appear at the foot of the page they belong to; verse keeps its line numbers in the margin
 - Books and reading positions are stored only in your own browser; nothing is uploaded
 
 DRM-protected books are not supported.

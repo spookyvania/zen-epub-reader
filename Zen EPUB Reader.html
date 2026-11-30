@@ -213,14 +213,16 @@ async function parseBook(buf, fileName) {
   if (!toc.length) toc = spine.map((path, i) => ({ label: 'section ' + (i + 1), depth: 0, path, frag: '' }));
   for (const t of toc) { t.index = spine.indexOf(t.path); if (!t.label) t.label = 'untitled'; }
 
+  const { notes, skip, noteSrc } = await findNotes(spine, text, new Set(toc.map(t => t.path)));
+
   const title = meta('title') || fileName.replace(/\.epub$/i, '');
   const urls = new Map();
   // Section weights (by file size) so overall progress reflects length, not section count.
-  const sizes = spine.map(p => zip.size(p) || 1), before = [];
+  const sizes = spine.map((p, i) => skip.has(i) ? 0 : zip.size(p) || 1), before = [];
   let total = 0;
   for (const s of sizes) { before.push(total); total += s; }
   return {
-    sizes, before, total,
+    sizes, before, total, notes, skip, noteSrc,
     id: meta('identifier') || title + ':' + buf.byteLength,
     title, author: meta('creator'), spine, toc, text,
     async url(path) {
@@ -230,6 +232,66 @@ async function parseBook(buf, fileName) {
     },
     close() { for (const u of urls.values()) URL.revokeObjectURL(u); urls.clear(); },
   };
+}
+
+/* Footnotes: a short link whose target block links back to the referring section (or is marked
+   as a note). Sections made of nothing but notes are skipped when paging through the book. */
+const noteish = el => /\b(noteref|footnote|endnote|rearnote|note)\b|doc-(noteref|footnote|endnote)/i
+  .test([el.getAttribute('epub:type'), el.getAttribute('role'), el.getAttribute('class')].join(' '));
+const bare = s => (s || '').replace(/\s+/g, '').length;
+
+async function findNotes(spine, text, listed) {
+  const notes = new Map(), skip = new Set(), noteSrc = new Map(), blocks = new Map();
+  const index = new Map(spine.map((p, i) => [p, i]));
+  const docs = await Promise.all(spine.map(async p => { try { return parseXhtml(await text(p)); } catch { return null; } }));
+  const found = [], byRef = new Map();
+  docs.forEach((doc, si) => {
+    if (!doc) return;
+    const S = spine[si];
+    for (const a of doc.querySelectorAll('a[href]')) {
+      const h = a.getAttribute('href');
+      if (!h.includes('#') || /^[a-z][a-z0-9+.-]*:/i.test(h)) continue;
+      const typed = noteish(a);
+      if (!typed && clean(a.textContent).length > 8) continue;
+      const { path: T, frag } = resolve(S, h), ti = index.get(T);
+      let el = frag && ti != null && docs[ti]?.getElementById(frag);
+      if (!el) continue;
+      if (!bare(el.textContent) && el.nextElementSibling) el = el.nextElementSibling; // empty anchor before its note
+      const block = el.closest('aside, li, dd, p, div, section') || el;
+      const all = block.textContent;
+      if (bare(all) > 1500) continue;
+      const back = [...block.querySelectorAll('a[href]')].find(b => resolve(T, b.getAttribute('href')).path === S);
+      // a back-linked note starts (or ends) with its link back, e.g. "25 neat's cattle's" or "… ↩"
+      const at = back ? all.indexOf(back.textContent) : -1;
+      const score = typed || noteish(block) || noteish(el) ? 3
+        : back && bare(all.slice(0, at)) <= 3 ? 2
+        : back && bare(all.slice(at + back.textContent.length)) <= 3 ? 1 : 0;
+      if (!score) continue;
+      // number on its own line with the note in the next paragraph
+      const body = [block];
+      if (back && bare(all) - bare(back.textContent) < 3 && block.nextElementSibling) body.push(block.nextElementSibling);
+      const c = { a, back, block, body, key: T + '#' + frag, ti, si, score };
+      found.push(c);
+      byRef.set(a, c);
+    }
+  });
+  for (const c of found) {
+    // A note and its reference often link to each other; keep the direction that looks more like a note.
+    const r = c.back && byRef.get(c.back);
+    if (r && r.block.contains(c.a) && r.score > c.score) continue;
+    notes.set(c.key, c.body);
+    if (!blocks.has(c.ti)) blocks.set(c.ti, new Set());
+    for (const b of c.body) blocks.get(c.ti).add(b);
+    if (!noteSrc.has(c.ti) && c.ti !== c.si) noteSrc.set(c.ti, { i: c.si, frag: c.back ? resolve(spine[c.ti], c.back.getAttribute('href')).frag : '' });
+  }
+  for (const [ti, set] of blocks) {
+    const body = docs[ti].querySelector('body') || docs[ti].documentElement;
+    let rest = bare(body.textContent);
+    for (const b of set) if (![...set].some(o => o !== b && o.contains(b))) rest -= bare(b.textContent);
+    if (rest < 30 && !listed.has(spine[ti])) skip.add(ti);
+  }
+  if (skip.size >= spine.length) skip.clear();
+  return { notes, skip, noteSrc };
 }
 
 /* ---------- library (IndexedDB) ---------- */
@@ -299,23 +361,91 @@ shadow.innerHTML = `<style>
   table { border-collapse: collapse; max-width: 100%; }
   td, th { border: 1px solid var(--line); padding: 0 1ch; }
   hr { border: 0; border-top: 1px solid var(--line); margin: 3.2em 0; }
-</style><article></article>`;
-const article = shadow.querySelector('article');
+  /* verse: lines sit together, line numbers hang in a left gutter, speakers get a little air */
+  article.verse p, article.verse div { margin: 0; }
+  article.verse .zen-sp { margin-top: .8em; }
+  .zen-lnwrap > :not(.zen-ln) { margin-left: 5ch; }
+  .zen-ln { height: 0; width: 4ch; margin: 0; text-align: right; color: var(--dim); overflow: visible; break-after: avoid; }
+  .zen-ln *, .zen-num * { font: inherit; }
+  article.verse p { position: relative; }
+  .zen-num { position: absolute; left: -5ch; width: 4ch; text-align: right; color: var(--dim); }
+  a[data-note] { color: inherit; text-decoration: underline dotted; cursor: help; }
+  /* notes for the current page */
+  .notes { box-sizing: border-box; overflow-y: auto; border-top: 1px solid var(--line); padding-top: .6em; font-size: .8em; line-height: 1.5; }
+  .notes:empty { border-color: transparent; }
+  .notes p, .notes div, .notes li, .notes dd, .notes aside, .notes section { display: inline; margin: 0; padding: 0; }
+  .note { margin-right: 2ch; }
+  .note b { font-weight: bold; }
+  .note.hl { background: var(--line); }
+</style><article></article><aside class="notes"></aside>`;
+const article = shadow.querySelector('article'), notesEl = shadow.querySelector('.notes');
+let notesOn = store.get('notes', true), refs = [], refPages = [];
+const noteCache = new Map();
+function noteNode(k) {
+  if (!noteCache.has(k)) {
+    const el = document.createElement('span');
+    el.append(...book.notes.get(k).map(n => document.importNode(n, true)));
+    el.querySelectorAll('script,style,link,iframe,object,embed,form,img,svg,audio,video').forEach(n => n.remove());
+    for (const e of el.querySelectorAll('*')) {
+      for (const a of [...e.attributes]) if (/^on/i.test(a.name) || a.name === 'style' || a.name === 'id') e.removeAttribute(a.name);
+    }
+    el.querySelectorAll('a').forEach((a, n) => {
+      const r = document.createElement(n ? 'span' : 'b');
+      r.append(...a.childNodes); a.replaceWith(r);
+    });
+    el.className = 'note';
+    el.dataset.key = k;
+    noteCache.set(k, el);
+  }
+  return noteCache.get(k).cloneNode(true);
+}
+function renderNotes(p) {
+  const seen = new Set();
+  notesEl.replaceChildren(...refs.flatMap((a, n) => {
+    const k = a.getAttribute('data-note');
+    if (refPages[n] !== p || seen.has(k)) return [];
+    seen.add(k);
+    return [noteNode(k)];
+  }));
+}
 
 /* Pagination: the section is laid out in CSS columns, each exactly one window-sized page wide. */
 const GAP = 48;
 let page = 0, pages = 1, pageW = 0;
 function layout() {
   pageW = $('content').clientWidth;
+  const H = $('content').clientHeight;
   article.style.width = article.style.columnWidth = pageW + 'px';
-  article.style.setProperty('--ph', article.clientHeight + 'px');
-  pages = Math.max(1, Math.round((article.scrollWidth + GAP) / (pageW + GAP)));
+  const fit = B => {
+    article.style.height = H - B + 'px';
+    notesEl.style.height = B + 'px';
+    article.style.setProperty('--ph', H - B + 'px');
+    pages = Math.max(1, Math.round((article.scrollWidth + GAP) / (pageW + GAP)));
+    refPages = refs.map(pageOf);
+  };
+  notesEl.hidden = !(notesOn && refs.length);
+  if (notesEl.hidden) return fit(0);
+  // Size the notes band to the page that needs the most room (capped at 40% of the window).
+  let B = Math.round(H * .3);
+  for (let pass = 0; pass < 3; pass++) {
+    fit(B);
+    notesEl.style.height = '';
+    let need = 0;
+    for (let p = 0; p < pages; p++) { renderNotes(p); need = Math.max(need, notesEl.offsetHeight); }
+    const nb = Math.min(Math.round(H * .4), Math.ceil(need));
+    if (Math.abs(nb - B) < 2) break;
+    B = nb;
+  }
+  fit(B);
 }
 function goPage(n) {
   page = Math.min(pages - 1, Math.max(0, n));
   article.scrollLeft = page * (pageW + GAP);
+  if (!notesEl.hidden) { renderNotes(page); notesEl.scrollTop = 0; }
   updateProgress();
 }
+// Next/previous readable section, skipping sections that hold only notes.
+function step(i, d) { do i += d; while (book.skip.has(i)); return i; }
 function relayout() {
   if (!book) return;
   const f = page / pages;
@@ -325,8 +455,8 @@ function relayout() {
 function turn(d) {
   if (!book) return;
   const n = page + d;
-  if (n >= pages) { if (cur < book.spine.length - 1) showChapter(cur + 1); }
-  else if (n < 0) { if (cur > 0) showChapter(cur - 1, { last: true }); }
+  if (n >= pages) { const j = step(cur, 1); if (j < book.spine.length) showChapter(j); }
+  else if (n < 0) { const j = step(cur, -1); if (j >= 0) showChapter(j, { last: true }); }
   else goPage(n);
 }
 const pageOf = el => Math.floor((el.getBoundingClientRect().left - article.getBoundingClientRect().left + article.scrollLeft) / (pageW + GAP));
@@ -351,6 +481,7 @@ async function openBuffer(buf, fileName, save) {
   const b = await parseBook(buf, fileName);
   book?.close();
   book = b;
+  noteCache.clear();
   $('error').textContent = '';
   $('title').textContent = book.author ? book.title + ' · ' + book.author : book.title;
   document.title = book.title;
@@ -368,7 +499,14 @@ async function openBuffer(buf, fileName, save) {
 
 async function showChapter(i, opt = {}) {
   if (!book) return;
-  cur = i = Math.min(book.spine.length - 1, Math.max(0, i | 0));
+  i = Math.min(book.spine.length - 1, Math.max(0, i | 0));
+  if (book.skip.has(i)) { // a notes-only section: go to the text that refers to it instead
+    const s = book.noteSrc.get(i);
+    if (s && !book.skip.has(s.i)) return showChapter(s.i, { frag: s.frag });
+    const j = step(i, 1);
+    return showChapter(j < book.spine.length ? j : step(i, -1));
+  }
+  cur = i;
   const path = book.spine[i];
   const doc = parseXhtml(await book.text(path));
   const body = doc.querySelector('body') || doc.documentElement;
@@ -391,13 +529,52 @@ async function showChapter(i, opt = {}) {
     const h = a.getAttribute('href');
     if (/^(https?|mailto):/i.test(h)) { a.setAttribute('target', '_blank'); a.setAttribute('rel', 'noopener noreferrer'); }
     else if (/^[a-z][a-z0-9+.-]*:/i.test(h)) a.removeAttribute('href');
-    else { const r = resolve(path, h); a.setAttribute('data-path', r.path); a.setAttribute('data-frag', r.frag); a.setAttribute('href', '#'); }
+    else {
+      const r = resolve(path, h), key = r.path + '#' + r.frag;
+      a.setAttribute('data-path', r.path); a.setAttribute('data-frag', r.frag); a.setAttribute('href', '#');
+      if (book.notes.has(key) && r.path !== path) {
+        a.setAttribute('data-note', key);
+        a.setAttribute('title', clean(book.notes.get(key).map(n => n.textContent).join(' ')));
+      }
+    }
+  }
+  // Line numbers: blocks holding nothing but a number. Their presence marks the section as verse.
+  let lines = 0;
+  for (const el of body.querySelectorAll('p, div')) {
+    if (el.querySelector('p, div, img, table, ul, ol') || !/^\d{1,4}$/.test(el.textContent.trim())) continue;
+    el.setAttribute('class', 'zen-ln');
+    el.parentNode.classList?.add('zen-lnwrap');
+    lines++;
+  }
+  const verse = lines >= 3;
+  if (verse) {
+    const NAME = /^[A-Z][A-Z’'.-]+(?: [A-Z][A-Z’'.-]+)*/;
+    for (const p of body.querySelectorAll('p')) {
+      // speaker names: a capitalised name alone on its line, or followed by a wide space
+      const t = p.textContent.trim();
+      if (!p.classList.contains('zen-ln') && new RegExp(NAME.source + '(?:\\s{2,}|$)').test(t)) p.classList.add('zen-sp');
+    }
+    // Hang each number beside the line it counts (skipping a speaker name on its own line).
+    for (const ln of [...body.querySelectorAll('.zen-ln')]) {
+      const next = ln.nextElementSibling;
+      const cands = !next ? [] : next.localName === 'p' ? [next] : [...next.querySelectorAll('p')];
+      const line = cands.find(p => !new RegExp(NAME.source + '$').test(p.textContent.trim()));
+      if (!line) continue;
+      const num = doc.createElementNS(line.namespaceURI, 'span');
+      num.setAttribute('class', 'zen-num');
+      num.append(...ln.childNodes);
+      line.prepend(num);
+      ln.remove();
+    }
   }
   if (i !== cur) return; // a newer navigation happened while loading
 
   const frag = document.createDocumentFragment();
   for (const n of [...body.childNodes]) frag.append(document.importNode(n, true));
   article.replaceChildren(frag);
+  article.classList.toggle('verse', verse);
+  article.classList.toggle('zen-lnwrap', body.classList?.contains('zen-lnwrap') || false);
+  refs = [...article.querySelectorAll('a[data-note]')];
 
   article.scrollLeft = 0;
   layout();
@@ -419,6 +596,7 @@ function updateProgress() {
 // Turn pages with the wheel, or by clicking: left third goes back, the rest goes forward.
 let wheelAt = 0;
 scroller.addEventListener('wheel', e => {
+  if (e.composedPath().includes(notesEl) && notesEl.scrollHeight > notesEl.clientHeight) return; // let long notes scroll
   e.preventDefault();
   if (Math.abs(e.deltaY) < 4 || Date.now() - wheelAt < 200) return;
   wheelAt = Date.now();
@@ -426,7 +604,8 @@ scroller.addEventListener('wheel', e => {
 }, { passive: false });
 let clickTurn = store.get('clickTurn', true);
 scroller.addEventListener('click', e => {
-  if (!clickTurn ||e.composedPath().some(n => n.localName === 'a') || String(getSelection())) return;
+  const path = e.composedPath();
+  if (!clickTurn || path.includes(notesEl) || path.some(n => n.localName === 'a') || String(getSelection())) return;
   turn(e.clientX < innerWidth / 3 ? -1 : 1);
 });
 
@@ -434,6 +613,12 @@ shadow.addEventListener('click', e => {
   const a = e.target.closest?.('a[data-path]');
   if (!a) return;
   e.preventDefault();
+  const key = a.getAttribute('data-note');
+  if (key) { // a note reference: point at its note below instead of leaving the page
+    const n = [...notesEl.children].find(c => c.dataset.key === key);
+    if (n) { n.scrollIntoView({ block: 'nearest' }); n.classList.add('hl'); setTimeout(() => n.classList.remove('hl'), 1200); }
+    return;
+  }
   const idx = book.spine.indexOf(a.getAttribute('data-path'));
   if (idx < 0) return;
   showChapter(idx, { frag: a.getAttribute('data-frag') });
@@ -447,6 +632,7 @@ const menus = {
     ['text size ›', () => openMenu('size'), true],
     ['theme ›', () => openMenu('theme'), true],
     ['click to turn ›', () => openMenu('click'), true],
+    ['notes ›', () => openMenu('notes'), true],
     book && ['library', goHome],
     ['open file…', () => $('file').click()],
   ],
@@ -459,6 +645,7 @@ const menus = {
   ],
   theme: () => ['light', 'dark'].map(t => [(t === theme ? '* ' : '  ') + t, () => setTheme(t), true]),
   click: () => [true, false].map(v => [(v === clickTurn ? '* ' : '  ') + (v ? 'on' : 'off'), () => { clickTurn = v; store.set('clickTurn', v); }, true]),
+  notes: () => [true, false].map(v => [(v === notesOn ? '* ' : '  ') + (v ? 'on' : 'off'), () => { notesOn = v; store.set('notes', v); relayout(); }, true]),
 };
 let menuName = null;
 function openMenu(name, focusIndex) {
