@@ -59,6 +59,8 @@
   #ui-pdf canvas { display: block; mix-blend-mode: multiply; }
   /* dark: invert, keep hues, and stretch contrast so yellowed scans become dark paper with light text */
   :root[data-theme="dark"] #ui-pdf canvas { filter: invert(1) hue-rotate(180deg) contrast(1.5) brightness(.85) saturate(.7); mix-blend-mode: normal; }
+  /* cleaned pages are already drawn in the theme's ink and paper */
+  #ui-pdf canvas.clean, :root[data-theme="dark"] #ui-pdf canvas.clean { filter: none; mix-blend-mode: normal; }
   #ui-home { padding: 2em 1ch; }
   #ui-home > * { max-width: 68ch; margin: 0 auto; }
   #ui-library { list-style: none; padding: 0; }
@@ -107,7 +109,7 @@ const store = {
 };
 
 let theme = store.get('theme', matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-function setTheme(t) { theme = t; store.set('theme', t); document.documentElement.dataset.theme = t; }
+function setTheme(t) { theme = t; store.set('theme', t); document.documentElement.dataset.theme = t; if (book?.pdf && pdfClean) relayout(); }
 document.documentElement.dataset.theme = theme;
 
 const FS_MIN = 10, FS_MAX = 40;
@@ -722,21 +724,127 @@ async function showPdfPage(n, opt = {}) {
   const cs = getComputedStyle(scroller);
   const W = scroller.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
   const H = scroller.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+  const crop = pdfTrim ? await pdfCrop(b, want) : null;
+  if (book !== b || page !== want) return;
   const v1 = pg.getViewport({ scale: 1 }), dpr = devicePixelRatio || 1;
-  const vp = pg.getViewport({ scale: Math.min(W / v1.width, H / v1.height) * pdfZoom * dpr });
+  const area = crop || { x: 0, y: 0, w: v1.width, h: v1.height };
+  const s = Math.min(W / area.w, H / area.h) * pdfZoom * dpr;
+  const vp = pg.getViewport({ scale: s, offsetX: -area.x * s, offsetY: -area.y * s });
   const c = document.createElement('canvas');
-  c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+  c.width = Math.floor(area.w * s); c.height = Math.floor(area.h * s);
   c.style.width = c.width / dpr + 'px'; c.style.height = c.height / dpr + 'px';
   pdfTask?.cancel();
   const task = pdfTask = pg.render({ canvasContext: c.getContext('2d'), viewport: vp });
   try { await task.promise; } catch (err) { if (err?.name === 'RenderingCancelledException') return; throw err; }
   if (book !== b || page !== want) return;
+  if (pdfClean) cleanInk(c);
   $('pdf').replaceChildren(c);
+  if (pdfTrim && want + 1 < b.pages) pdfCrop(b, want + 1); // measure the next page while the reader reads this one
   scroller.scrollTop = opt.end ? scroller.scrollHeight : frac * scroller.scrollHeight;
   if (!opt.keep) scroller.scrollLeft = (scroller.scrollWidth - scroller.clientWidth) / 2;
   activeToc = -1;
   b.toc.forEach((t, k) => { if (t.index <= want) activeToc = k; });
   updateProgress();
+}
+
+// Trimming margins: each page is drawn small once to find where its ink is. Every page is then shown at the size of
+// the book's usual text block (the median over a sample of pages), so the type stays the same size from page to page.
+let pdfTrim = store.get('pdfTrim', true), pdfClean = store.get('pdfClean', true);
+async function inkBox(b, n) {
+  const pg = await b.pdf.getPage(n + 1), v1 = pg.getViewport({ scale: 1 }), s = 360 / v1.width;
+  const c = document.createElement('canvas'), vp = pg.getViewport({ scale: s });
+  c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  await pg.render({ canvasContext: ctx, viewport: vp }).promise;
+  const w = c.width, h = c.height, d = ctx.getImageData(0, 0, w, h).data, L = new Uint8Array(w * h);
+  for (let i = 0; i < L.length; i++) L[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
+  const paper = percentile(L, .9), cut = paper * .78;
+  if (paper < 90) return null; // a dark page (a photograph, a cover): leave it whole
+  // ignore a thin frame at the edges, where scans pick up shadows of the binding and the scanner lid
+  const fx = Math.round(w * .01), fy = Math.round(h * .01);
+  const rows = new Uint32Array(h);
+  for (let y = fy; y < h - fy; y++) for (let x = fx; x < w - fx; x++) if (L[y * w + x] < cut) rows[y]++;
+  const span = (counts, min, max) => { // first and last runs of two marked lines, so lone specks don't count
+    const ok = i => counts[i] >= min && counts[i] <= max;
+    let a = 0, z = counts.length - 1;
+    while (a < z && !(ok(a) && ok(a + 1))) a++;
+    while (z > a && !(ok(z) && ok(z - 1))) z--;
+    return a < z ? [a, z] : null;
+  };
+  const ry = span(rows, 3, (w - 2 * fx) * .6);
+  if (!ry) return null;
+  const cols = new Uint32Array(w);
+  for (let y = ry[0]; y <= ry[1]; y++) for (let x = fx; x < w - fx; x++) if (L[y * w + x] < cut) cols[x]++;
+  const rx = span(cols, 2, (ry[1] - ry[0]) * .6);
+  if (!rx) return null;
+  return { x0: rx[0] / s, x1: (rx[1] + 1) / s, y0: ry[0] / s, y1: (ry[1] + 1) / s, W: v1.width, H: v1.height };
+}
+function percentile(L, p) {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < L.length; i += 3) hist[L[i]]++;
+  let need = Math.ceil(L.length / 3 * p), v = 0;
+  while (v < 255 && (need -= hist[v]) > 0) v++;
+  return v;
+}
+function pdfBox(b, n) {
+  b.boxes ??= new Map();
+  if (!b.boxes.has(n)) b.boxes.set(n, inkBox(b, n).catch(() => null));
+  return b.boxes.get(n);
+}
+function pdfUsual(b) { // the usual text block, from pages spread through the middle of the book
+  return b.usual ??= (async () => {
+    const picks = [...new Set([.2, .3, .4, .5, .6, .7, .8].map(f => Math.floor(f * b.pages)))];
+    const boxes = [];
+    for (const n of picks) { const x = await pdfBox(b, n); if (x) boxes.push(x); }
+    const med = a => a.sort((p, q) => p - q)[a.length >> 1];
+    return boxes.length < 3 ? null : { w: med(boxes.map(x => x.x1 - x.x0)), h: med(boxes.map(x => x.y1 - x.y0)) };
+  })();
+}
+async function pdfCrop(b, n) {
+  const [box, usual] = await Promise.all([pdfBox(b, n), pdfUsual(b)]);
+  if (!box) return null;
+  const pad = box.W * .03;
+  const w = Math.min(box.W, Math.max(box.x1 - box.x0, usual?.w || 0) + 2 * pad);
+  const h = Math.min(box.H, Math.max(box.y1 - box.y0, usual?.h || 0) + 2 * pad);
+  const x = Math.min(box.W - w, Math.max(0, (box.x0 + box.x1) / 2 - w / 2));
+  const y = Math.min(box.H - h, Math.max(0, box.y0 - pad));
+  return { x, y, w, h };
+}
+
+// Cleaning: redraw the page in the theme's own ink and paper. The page's paper tone and darkest ink are measured,
+// stretched to full contrast, and the faint edges of letters are strengthened, so thin type on yellowed scans
+// reads as crisp light-on-dark (or dark-on-light) text instead of a dim photographic negative.
+const hexRgb = v => { const m = v.trim().replace('#', ''); return [0, 2, 4].map(i => parseInt(m.slice(i, i + 2), 16)); };
+function cleanInk(c) {
+  const ctx = c.getContext('2d', { willReadFrequently: true }), img = ctx.getImageData(0, 0, c.width, c.height), d = img.data;
+  const L = new Uint8Array(d.length / 4);
+  for (let i = 0; i < L.length; i++) L[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
+  const paper = percentile(L, .9), ink = Math.min(percentile(L, .005), paper - 60);
+  if (paper < 90) return; // a dark page (a photograph, a cover): leave it as it is
+  // Scans are lit unevenly, so the paper tone is measured in a coarse grid of tiles and smoothed between them.
+  const W = c.width, H = c.height, B = Math.max(16, Math.round(W / 20)), gw = Math.ceil(W / B), gh = Math.ceil(H / B);
+  const grid = new Float32Array(gw * gh), tile = new Uint8Array(B * B);
+  for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+    let n = 0;
+    for (let y = gy * B; y < Math.min(H, gy * B + B); y += 2) for (let x = gx * B; x < Math.min(W, gx * B + B); x += 2) tile[n++] = L[y * W + x];
+    grid[gy * gw + gx] = Math.max(ink + 40, percentile(tile.subarray(0, n), .9));
+  }
+  const inkR = ink / paper;
+  const css = getComputedStyle(document.documentElement), fg = hexRgb(css.getPropertyValue('--fg')), bg = hexRgb(css.getPropertyValue('--bg'));
+  for (let y = 0; y < H; y++) {
+    const fy = Math.min(gh - 1, Math.max(0, (y + .5) / B - .5)), y0 = fy | 0, y1 = Math.min(gh - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < W; x++) {
+      const fx = Math.min(gw - 1, Math.max(0, (x + .5) / B - .5)), x0 = fx | 0, x1 = Math.min(gw - 1, x0 + 1), tx = fx - x0;
+      const p = (grid[y0 * gw + x0] * (1 - tx) + grid[y0 * gw + x1] * tx) * (1 - ty) + (grid[y1 * gw + x0] * (1 - tx) + grid[y1 * gw + x1] * tx) * ty;
+      const i = y * W + x;
+      // darkness relative to the local paper, with a small dead zone so paper grain drops out
+      let t = ((1 - L[i] / p) / (1 - inkR) - .1) / .9;
+      t = t <= 0 ? 0 : t >= 1 ? 1 : t ** .7;
+      d[i * 4] = bg[0] + (fg[0] - bg[0]) * t; d[i * 4 + 1] = bg[1] + (fg[1] - bg[1]) * t; d[i * 4 + 2] = bg[2] + (fg[2] - bg[2]) * t; d[i * 4 + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  c.classList.add('clean');
 }
 
 // When zoomed in past the window, a turn first scrolls down (or up) the page, then moves to the next one.
@@ -841,7 +949,7 @@ const menus = {
   root: () => [
     book && ['contents ›', () => openMenu('contents'), true],
     book && ['go to ›', () => openMenu('goto'), true],
-    book?.pdf ? ['zoom ›', () => openMenu('zoom'), true] : ['text size ›', () => openMenu('size'), true],
+    book?.pdf ? ['page ›', () => openMenu('zoom'), true] : ['text size ›', () => openMenu('size'), true],
     ['theme ›', () => openMenu('theme'), true],
     ['click to turn ›', () => openMenu('click'), true],
     !book?.pdf && ['notes ›', () => openMenu('notes'), true],
@@ -856,6 +964,10 @@ const menus = {
     ['- smaller', () => changeZoom(-.1), true],
     ['+ larger', () => changeZoom(.1), true],
     ['= whole page', () => changeZoom(1 - pdfZoom), true],
+    ['  margins'],
+    ...[true, false].map(v => [(v === pdfTrim ? '* ' : '  ') + (v ? 'trimmed' : 'as printed'), () => { pdfTrim = v; store.set('pdfTrim', v); relayout(); }, true]),
+    ['  ink'],
+    ...[true, false].map(v => [(v === pdfClean ? '* ' : '  ') + (v ? 'cleaned' : 'as scanned'), () => { pdfClean = v; store.set('pdfClean', v); relayout(); }, true]),
   ],
   size: () => [
     ['  ' + fontSize + 'px'],

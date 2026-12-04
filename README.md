@@ -14,7 +14,7 @@ Or download `Zen EPUB Reader.html` and double-click it.
 - Footnotes and glosses appear with the page they belong to: in a band at the foot of the page, or (menu → notes → side) in a right-hand margin level with the line they gloss. Verse keeps its line numbers in the margin
 - Books and reading positions are stored only in your own browser; nothing is uploaded
 
-**PDFs** are shown page by page as printed, fitted to the window. `-` `+` zoom (`0` returns to the whole page); when zoomed in, turning first scrolls down the page. Dark mode inverts the page, so photos look like negatives. The PDF's bookmarks become the contents menu. Opened straight from disk, PDFs render a little more slowly, because the browser does not allow the background worker there.
+**PDFs** are shown page by page as printed, fitted to the window. Blank margins are trimmed so the text fills the screen, and scanned pages are redrawn as clean ink on the theme's paper (uneven lighting and yellowed paper drop out); both can be turned off under menu → page. `-` `+` zoom (`0` returns to the whole page); when zoomed in, turning first scrolls down the page. Dark mode inverts the page, so photos look like negatives. The PDF's bookmarks become the contents menu. Opened straight from disk, PDFs render a little more slowly, because the browser does not allow the background worker there.
 
 DRM-protected books are not supported.
 
