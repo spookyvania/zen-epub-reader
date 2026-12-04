@@ -1,18 +1,22 @@
 # Zen EPUB Reader
 
-A minimal, terminal-style EPUB reader in a single HTML file. No install, no dependencies, works offline.
+A minimal, terminal-style EPUB and PDF reader in a single HTML file. No install, works offline.
 
 **Use it:** https://spookyvania.github.io/zen-epub-reader/
 
 Or download `Zen EPUB Reader.html` and double-click it.
 
-- Open an `.epub` with the button or by dragging it onto the window
+- Open an `.epub` or `.pdf` with the button or by dragging it onto the window
 - `≡` or `m` opens the menu: contents, text size, light/dark theme, library
 - Pages fit the window: `←` `→`, space, mouse wheel, or a click turn the page
 - `-` `+` change text size
 - Footnotes and glosses appear with the page they belong to: in a band at the foot of the page, or (menu → notes → side) in a right-hand margin level with the line they gloss. Verse keeps its line numbers in the margin
 - Books and reading positions are stored only in your own browser; nothing is uploaded
 
+**PDFs** are shown page by page as printed, fitted to the window. `-` `+` zoom (`0` returns to the whole page); when zoomed in, turning first scrolls down the page. Dark mode inverts the page, so photos look like negatives. The PDF's bookmarks become the contents menu. Opened straight from disk, PDFs render a little more slowly, because the browser does not allow the background worker there.
+
 DRM-protected books are not supported.
 
 MIT licensed — fork it, change it, share it.
+
+PDF support uses [pdf.js](https://github.com/mozilla/pdf.js) by Mozilla (Apache License 2.0), embedded unmodified in the HTML file. To update it, run `node tools/embed-pdfjs.mjs <unpacked pdfjs-dist package> "Zen EPUB Reader.html"`.
