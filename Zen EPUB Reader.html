@@ -43,6 +43,13 @@
   }
   #ui-menu button, #ui-menu span { display: block; width: 100%; padding: 0 1ch; white-space: pre-wrap; }
   #ui-menu span, .dim { color: var(--dim); }
+  body.reading #ui-title, body.reading #ui-progress { cursor: pointer; }
+  body.reading #ui-title:hover, body.reading #ui-progress:hover { color: var(--fg); }
+  /* go to: inline fields and a thin slider */
+  #ui-menu label.goto { display: block; padding: 0 1ch; white-space: pre; }
+  #ui-menu input { font: inherit; color: inherit; background: none; border: 0; border-bottom: 1px solid var(--dim); border-radius: 0; width: 7ch; padding: 0; text-align: right; outline: none; }
+  #ui-menu input:focus { border-bottom-color: var(--fg); }
+  #ui-menu input[type=range] { display: block; width: calc(100% - 2ch); margin: .6em 1ch .2em; border: 0; accent-color: var(--fg); }
 
   #ui-home { flex: 1; min-height: 0; overflow-y: auto; }
   #ui-scroller { flex: 1; min-height: 0; overflow: hidden; padding: 2em 2ch; outline: none; }
@@ -187,11 +194,17 @@ async function parseBook(buf, fileName) {
   const spine = tags(opf, 'itemref').map(r => manifest.get(r.getAttribute('idref'))).filter(p => p && zip.has(p));
   if (!spine.length) throw new Error('epub has no readable sections');
 
-  let toc = [];
+  let toc = [], pageList = [];
   try {
     if (navPath && zip.has(navPath)) {
       const doc = parseXhtml(await text(navPath));
       const navs = tags(doc, 'nav');
+      // EPUB 3 page-list: the printed edition's page numbers
+      const pl = navs.find(n => /\bpage-list\b/.test(n.getAttribute('epub:type') || '') || n.getAttribute('role') === 'doc-pagelist');
+      if (pl) for (const a of tags(pl, 'a')) {
+        const href = a.getAttribute('href');
+        if (href) pageList.push({ label: clean(a.textContent), ...resolve(navPath, href) });
+      }
       const nav = navs.find(n => /\btoc\b/.test(n.getAttribute('epub:type') || n.getAttribute('role') || '')) || navs[0];
       const walk = (list, depth) => {
         for (const li of kids(list, 'li')) {
@@ -221,7 +234,10 @@ async function parseBook(buf, fileName) {
   if (!toc.length) toc = spine.map((path, i) => ({ label: 'section ' + (i + 1), depth: 0, path, frag: '' }));
   for (const t of toc) { t.index = spine.indexOf(t.path); if (!t.label) t.label = 'untitled'; }
 
-  const { notes, skip, noteSrc } = await findNotes(spine, text, new Set(toc.map(t => t.path)));
+  const { notes, skip, noteSrc, marks } = await findNotes(spine, text, new Set(toc.map(t => t.path)));
+  const index = new Map(spine.map((p, i) => [p, i]));
+  pageList = pageList.map(p => ({ label: p.label, i: index.get(p.path), frag: p.frag })).filter(p => p.label && p.i != null);
+  const printPages = pageList.length ? pageList : marks;
 
   const title = meta('title') || fileName.replace(/\.epub$/i, '');
   const urls = new Map();
@@ -230,7 +246,7 @@ async function parseBook(buf, fileName) {
   let total = 0;
   for (const s of sizes) { before.push(total); total += s; }
   return {
-    sizes, before, total, notes, skip, noteSrc,
+    sizes, before, total, notes, skip, noteSrc, printPages,
     id: meta('identifier') || title + ':' + buf.byteLength,
     title, author: meta('creator'), spine, toc, text,
     async url(path) {
@@ -252,10 +268,16 @@ async function findNotes(spine, text, listed) {
   const notes = new Map(), skip = new Set(), noteSrc = new Map(), blocks = new Map();
   const index = new Map(spine.map((p, i) => [p, i]));
   const docs = await Promise.all(spine.map(async p => { try { return parseXhtml(await text(p)); } catch { return null; } }));
-  const found = [], byRef = new Map();
+  const found = [], byRef = new Map(), marks = [];
   docs.forEach((doc, si) => {
     if (!doc) return;
     const S = spine[si];
+    // printed-page markers, e.g. <span id="pageMap_6" epub:type="pagebreak" title="6"/>
+    for (const el of doc.querySelectorAll('[id]')) {
+      if (!pagebreak(el)) continue;
+      const label = clean(el.getAttribute('title') || el.getAttribute('aria-label') || el.textContent);
+      if (label) marks.push({ label, i: si, frag: el.getAttribute('id') });
+    }
     for (const a of doc.querySelectorAll('a[href]')) {
       const h = a.getAttribute('href');
       if (!h.includes('#') || /^[a-z][a-z0-9+.-]*:/i.test(h)) continue;
@@ -299,8 +321,9 @@ async function findNotes(spine, text, listed) {
     if (rest < 30 && !listed.has(spine[ti])) skip.add(ti);
   }
   if (skip.size >= spine.length) skip.clear();
-  return { notes, skip, noteSrc };
+  return { notes, skip, noteSrc, marks: marks.filter(m => !skip.has(m.i)) };
 }
+const pagebreak = el => /\bpagebreak\b/.test(el.getAttribute('epub:type') || '') || el.getAttribute('role') === 'doc-pagebreak';
 
 /* ---------- library (IndexedDB) ---------- */
 const db = {
@@ -515,6 +538,7 @@ function showError(err) { console.error(err); $('error').textContent = '! ' + (e
 function setView(reading) {
   $('scroller').hidden = !reading;
   $('home').hidden = reading;
+  document.body.classList.toggle('reading', reading);
   closeMenu();
   if (!reading) {
     $('title').textContent = document.title = 'Zen EPUB Reader';
@@ -590,6 +614,11 @@ async function showChapter(i, opt = {}) {
         a.setAttribute('title', clean(book.notes.get(key).map(n => n.textContent).join(' ')));
       }
     }
+  }
+  for (const el of body.querySelectorAll('[id]')) {
+    if (!pagebreak(el)) continue;
+    el.setAttribute('data-page', clean(el.getAttribute('title') || el.getAttribute('aria-label') || el.textContent));
+    el.classList.add('zen-pb');
   }
   // Line numbers: blocks holding nothing but a number. Their presence marks the section as verse.
   let lines = 0;
@@ -732,9 +761,42 @@ function updateProgress() {
     return store.set('pos:' + book.id, { pg: page, p });
   }
   const p =(book.before[cur] + (page + 1) / pages * book.sizes[cur]) / book.total;
-  $('progress').textContent = `${page + 1}/${pages} ${Math.round(p * 100)}%`;
+  const pp = printPageNow();
+  $('progress').textContent = `${pp ? 'p.' + pp + '  ' : ''}${page + 1}/${pages} ${Math.round(p * 100)}%`;
   $('bar').style.width = p * 100 + '%';
   store.set('pos:' + book.id, { i: cur, f: page / pages, p });
+}
+
+/* ---------- moving around: printed pages, percentages, PDF pages ---------- */
+// The printed page on screen: the last page marker at or before this page.
+function printPageNow() {
+  const L = book?.printPages;
+  if (!L?.length) return null;
+  let label = null;
+  for (const m of L) { if (m.i < cur) label = m.label; else break; }
+  for (const el of article.querySelectorAll('.zen-pb')) { if (pageOf(el) <= page) label = el.dataset.page; else break; }
+  return label;
+}
+function goPrintPage(v) {
+  const L = book.printPages, key = v.toLowerCase();
+  let m = L.find(x => x.label.toLowerCase() === key);
+  if (!m && /^\d+$/.test(v)) m = [...L].reverse().find(x => /^\d+$/.test(x.label) && +x.label <= +v); // nearest earlier page
+  if (!m) return false;
+  showChapter(m.i, { frag: m.frag });
+}
+// Where reading is now, as a fraction of the book (start of the visible page).
+const fractionNow = () => book.pdf ? page / book.pages : (book.before[cur] + page / pages * book.sizes[cur]) / book.total;
+function sectionAt(f) {
+  const t = Math.min(.9999, Math.max(0, f)) * book.total;
+  const i = book.spine.findIndex((_, k) => book.sizes[k] > 0 && t < book.before[k] + book.sizes[k]);
+  return i < 0 ? { i: step(book.spine.length, -1), frac: 1 } : { i, frac: (t - book.before[i]) / book.sizes[i] };
+}
+function goFraction(f) { const s = sectionAt(f); showChapter(s.i, { frac: s.frac }); }
+// The contents entry covering a spot: an EPUB section index, or a PDF page index.
+function chapterAt(index) {
+  let label = '';
+  for (const t of book.toc) if (t.index <= index) label = t.label;
+  return label;
 }
 
 // Turn pages with the wheel, or by clicking: left third goes back, the rest goes forward.
@@ -778,6 +840,7 @@ shadow.addEventListener('click', e => {
 const menus = {
   root: () => [
     book && ['contents ›', () => openMenu('contents'), true],
+    book && ['go to ›', () => openMenu('goto'), true],
     book?.pdf ? ['zoom ›', () => openMenu('zoom'), true] : ['text size ›', () => openMenu('size'), true],
     ['theme ›', () => openMenu('theme'), true],
     ['click to turn ›', () => openMenu('click'), true],
@@ -787,6 +850,7 @@ const menus = {
   ],
   contents: () => !book.toc.length ? [['  (this pdf has no bookmarks)']] : book.toc.map((t, n) =>
     [(n === activeToc ? '* ' : '  ') + '  '.repeat(t.depth) + t.label, () => book.pdf ? showPdfPage(t.index) : showChapter(t.index, { frag: t.frag })]),
+  goto: gotoRows,
   zoom: () => [
     ['  ' + Math.round(pdfZoom * 100) + '%' + (pdfZoom === 1 ? ' (whole page)' : '')],
     ['- smaller', () => changeZoom(-.1), true],
@@ -802,13 +866,62 @@ const menus = {
   click: () => [true, false].map(v => [(v === clickTurn ? '* ' : '  ') + (v ? 'on' : 'off'), () => { clickTurn = v; store.set('clickTurn', v); }, true]),
   notes: () => ['bottom', 'side', 'off'].map(v => [(v === notesMode ? '* ' : '  ') + v, () => { notesMode = v; store.set('notes', v); relayout(); }, true]),
 };
+// go to: type a page (printed page in an EPUB that has them, page in a PDF) or a percentage, or drag the slider.
+function gotoRows() {
+  const pdf = !!book.pdf, hasPrint = !pdf && book.printPages.length > 0;
+  const hint = Object.assign(document.createElement('span'), { className: 'dim' });
+  const field = (before, value, after, go) => {
+    const row = Object.assign(document.createElement('label'), { className: 'goto' });
+    const inp = Object.assign(document.createElement('input'), { value, spellcheck: false, autocomplete: 'off' });
+    inp.addEventListener('keydown', e => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const v = inp.value.trim();
+      if (v && go(v) !== false) closeMenu();
+      else hint.textContent = '  no such ' + (after.includes('%') ? 'place' : 'page');
+    });
+    row.append(before, inp, after);
+    return row;
+  };
+  const rows = [];
+  if (pdf) rows.push(field('  page ', page + 1, ' of ' + book.pages, v => {
+    const n = parseInt(v, 10);
+    if (!(n >= 1 && n <= book.pages)) return false;
+    showPdfPage(n - 1);
+  }));
+  if (hasPrint) {
+    const L = book.printPages;
+    rows.push(field('  page ', printPageNow() || '', ` (printed ${L[0].label}–${L[L.length - 1].label})`, goPrintPage));
+  }
+  if (!pdf) rows.push(field('  at   ', Math.round(fractionNow() * 100), ' %', v => {
+    const n = parseFloat(v);
+    if (!(n >= 0 && n <= 100)) return false;
+    goFraction(n / 100);
+  }));
+  // The slider previews where it points (chapter, page) and moves there when let go.
+  const range = Object.assign(document.createElement('input'), { type: 'range', min: 0, max: pdf ? book.pages - 1 : 1000 });
+  range.value = pdf ? page : Math.round(fractionNow() * 1000);
+  range.setAttribute('aria-label', 'position in book');
+  const preview = () => {
+    const v = +range.value, where = pdf ? chapterAt(v) : chapterAt(sectionAt(v / 1000).i);
+    hint.textContent = '  → ' + (pdf ? 'page ' + (v + 1) : (v / 10).toFixed(1) + '%') + (where ? '  ' + where : '');
+  };
+  range.addEventListener('input', preview);
+  range.addEventListener('change', () => pdf ? showPdfPage(+range.value) : goFraction(+range.value / 1000));
+  rows.push(range, hint);
+  preview();
+  return rows;
+}
+
 let menuName = null;
 function openMenu(name, focusIndex) {
   menuName = name;
   const rows = menus[name]().filter(Boolean);
   if (name !== 'root') rows.unshift(['‹ back', () => openMenu('root'), true]);
   const menu = $('menu');
-  menu.replaceChildren(...rows.map(([label, action, stay], n) => {
+  menu.replaceChildren(...rows.map((row, n) => {
+    if (row instanceof Node) return row;
+    const [label, action, stay] = row;
     if (!action) return Object.assign(document.createElement('span'), { textContent: label });
     const b = Object.assign(document.createElement('button'), { textContent: label });
     b.onclick = () => {
@@ -823,16 +936,21 @@ function openMenu(name, focusIndex) {
   const want = focusIndex != null ? menu.children[focusIndex] : btns[name === 'root' ? 0 : 1];
   (want?.tagName === 'BUTTON' ? want : btns[0])?.focus();
   if (name === 'contents' && focusIndex == null) [...btns].find(b => b.textContent.startsWith('*'))?.focus();
+  if (name === 'goto') { const f = menu.querySelector('input:not([type=range])') || menu.querySelector('input'); f.focus(); f.select?.(); }
 }
 function closeMenu() { menuName = null; $('menu').hidden = true; if (book) scroller.focus({ preventScroll: true }); }
 $('menu-btn').onclick = () => menuName ? closeMenu() : openMenu('root');
+// The title opens the contents; the page count opens "go to".
+$('title').onclick = () => { if (book) menuName === 'contents' ? closeMenu() : openMenu('contents'); };
+$('progress').onclick = () => { if (book) menuName === 'goto' ? closeMenu() : openMenu('goto'); };
 addEventListener('pointerdown', e => {
-  if (menuName && !$('menu').contains(e.target) && e.target !== $('menu-btn')) closeMenu();
+  if (menuName && !$('menu').contains(e.target) && ![$('menu-btn'), $('title'), $('progress')].includes(e.target)) closeMenu();
 });
 
 addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (menuName) {
+    if (document.activeElement?.tagName === 'INPUT' && e.key !== 'Escape') return; // typing a page number
     const btns = [...$('menu').querySelectorAll('button')], at = btns.indexOf(document.activeElement);
     if (e.key === 'ArrowDown') btns[(at + 1) % btns.length]?.focus();
     else if (e.key === 'ArrowUp') btns[(at - 1 + btns.length) % btns.length]?.focus();
@@ -844,6 +962,8 @@ addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'm') openMenu('root');
+  else if (e.key === 'c' && book) openMenu('contents');
+  else if (e.key === 'g' && book) openMenu('goto');
   else if (e.key === '+' || e.key === '=') book?.pdf ? changeZoom(.1) : changeFontSize(1);
   else if (e.key === '-') book?.pdf ? changeZoom(-.1) : changeFontSize(-1);
   else if (e.key === '0' && book?.pdf) changeZoom(1 - pdfZoom);

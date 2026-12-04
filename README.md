@@ -10,6 +10,7 @@ Or download `Zen EPUB Reader.html` and double-click it.
 - `≡` or `m` opens the menu: contents, text size, light/dark theme, library
 - Pages fit the window: `←` `→`, space, mouse wheel, or a click turn the page
 - `-` `+` change text size
+- Jump around: click the title (or `c`) for the table of contents; click the page count (or `g`) to go to a page number, a percentage, or drag a slider. Books with printed page numbers (many scholarly editions) let you type the print page
 - Footnotes and glosses appear with the page they belong to: in a band at the foot of the page, or (menu → notes → side) in a right-hand margin level with the line they gloss. Verse keeps its line numbers in the margin
 - Books and reading positions are stored only in your own browser; nothing is uploaded
 
