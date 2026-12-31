@@ -61,6 +61,18 @@
   :root[data-theme="dark"] #ui-pdf canvas { filter: invert(1) hue-rotate(180deg) contrast(1.5) brightness(.85) saturate(.7); mix-blend-mode: normal; }
   /* cleaned pages are already drawn in the theme's ink and paper */
   #ui-pdf canvas.clean, :root[data-theme="dark"] #ui-pdf canvas.clean { filter: none; mix-blend-mode: normal; }
+  /* the page's words, invisible and laid exactly over the drawing, so they can be selected, copied and looked up */
+  .pdf-page { position: relative; overflow: hidden; }
+  .textLayer { position: absolute; line-height: 1; text-align: initial; transform-origin: 0 0; text-size-adjust: none; forced-color-adjust: none; }
+  .textLayer :is(span, br) { position: absolute; color: transparent; white-space: pre; cursor: text; transform-origin: 0 0; z-index: 1; }
+  .textLayer ::selection { color: transparent; background: color-mix(in srgb, var(--fg) 25%, transparent); }
+  .textLayer br::selection { background: transparent; }
+  .textLayer[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+  .textLayer[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+  .textLayer[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
+  /* while selecting, a filler under the words keeps the selection from jumping when the pointer is between lines */
+  .textLayer .end { position: absolute; inset: 100% 0 0; z-index: 0; user-select: none; }
+  .textLayer:active .end { top: 0; }
   #ui-home { padding: 2em 1ch; }
   #ui-home > * { max-width: 68ch; margin: 0 auto; }
   #ui-library { list-style: none; padding: 0; }
@@ -400,6 +412,7 @@ shadow.innerHTML = `<style>
   .zen-lnwrap > :not(.zen-ln) { margin-left: 5ch; }
   .zen-ln { height: 0; width: 4ch; margin: 0; text-align: right; color: var(--dim); overflow: visible; break-after: avoid; }
   .zen-ln *, .zen-num * { font: inherit; }
+  .zen-ln, .zen-num { user-select: none; } /* leave line numbers out of selected verse */
   article.verse p { position: relative; }
   .zen-num { position: absolute; left: -5ch; width: 4ch; text-align: right; color: var(--dim); }
   a[data-note] { color: inherit; text-decoration: underline dotted; cursor: help; }
@@ -738,13 +751,29 @@ async function showPdfPage(n, opt = {}) {
   try { await task.promise; } catch (err) { if (err?.name === 'RenderingCancelledException') return; throw err; }
   if (book !== b || page !== want) return;
   if (pdfClean) cleanInk(c);
-  $('pdf').replaceChildren(c);
+  const sheet = document.createElement('div');
+  sheet.className = 'pdf-page';
+  sheet.append(c);
+  $('pdf').replaceChildren(sheet);
+  pdfText(pg, sheet, area, s / dpr).catch(err => console.warn('could not read the text of this page', err));
   if (pdfTrim && want + 1 < b.pages) pdfCrop(b, want + 1); // measure the next page while the reader reads this one
   scroller.scrollTop = opt.end ? scroller.scrollHeight : frac * scroller.scrollHeight;
   if (!opt.keep) scroller.scrollLeft = (scroller.scrollWidth - scroller.clientWidth) / 2;
   activeToc = -1;
   b.toc.forEach((t, k) => { if (t.index <= want) activeToc = k; });
   updateProgress();
+}
+
+// Lay the page's own text over its drawing. Scans with no recognised text simply have none.
+async function pdfText(pg, sheet, area, scale) {
+  const layer = document.createElement('div'), end = document.createElement('div');
+  layer.className = 'textLayer';
+  end.className = 'end';
+  layer.style.setProperty('--scale-factor', scale);
+  layer.style.left = -area.x * scale + 'px'; layer.style.top = -area.y * scale + 'px';
+  sheet.append(layer);
+  await new pdfjs.TextLayer({ textContentSource: pg.streamTextContent(), container: layer, viewport: pg.getViewport({ scale }) }).render();
+  layer.append(end);
 }
 
 // Trimming margins: each page is drawn small once to find where its ink is. Every page is then shown at the size of
